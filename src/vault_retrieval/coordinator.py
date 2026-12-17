@@ -116,6 +116,17 @@ class Coordinator:
         registry = Registry(self.config)
         self.supersede()
         sources, actions = [], []
+        replaces = plan.get("replaces", []) if isinstance(plan, dict) else []
+        if (
+            not isinstance(replaces, list)
+            or len(replaces) > 20
+            or any(not isinstance(x, str) or not re.fullmatch(r"[0-9a-f]{64}", x) for x in replaces)
+            or len(set(replaces)) != len(replaces)
+        ):
+            raise VaultError(
+                "invalid_replacement", "replaces must contain at most 20 distinct proposal IDs."
+            )
+        replaces = sorted(replaces)
         if not plan or not plan.get("sources") or not plan.get("changes"):
             raise VaultError(
                 "invalid_plan", "A proposal needs source IDs/revisions and concrete changes."
@@ -268,16 +279,38 @@ class Coordinator:
                 }
             ).encode()
         )
+        if replaces:
+            batch_id = digest(canonical({"plan_digest": batch_id, "replaces": replaces}).encode())
         existing = self.db.execute("SELECT * FROM proposals WHERE id=?", (batch_id,)).fetchone()
         if existing:
             return {"id": batch_id, "state": existing["state"]}
+        source_revisions = {(s["id"], s["revision"]) for s in sources}
+        for ident in replaces:
+            row = self.db.execute("SELECT * FROM proposals WHERE id=?", (ident,)).fetchone()
+            if not row or row["state"] != "pending":
+                raise VaultError(
+                    "invalid_replacement", "Only pending, unapproved proposals can be replaced."
+                )
+            old = json.loads(row["body"])
+            if (
+                old.get("purpose", "study_notes") != purpose
+                or old.get("authorization") != authorization
+            ):
+                raise VaultError(
+                    "invalid_replacement",
+                    "Replacement must retain the proposal purpose and authorization.",
+                )
+            if not {(s["id"], s["revision"]) for s in old["sources"]} <= source_revisions:
+                raise VaultError(
+                    "invalid_replacement", "Replacement must include every old source revision."
+                )
         for source in sources:
             reserved = self.db.execute(
                 "SELECT proposal_id FROM work WHERE document_id=? AND revision=? "
                 "AND state<>'completed'",
                 (source["id"], source["revision"]),
             ).fetchone()
-            if reserved and reserved[0]:
+            if reserved and reserved[0] and reserved[0] not in replaces:
                 raise VaultError(
                     "pending_proposal", "An unchanged proposal already covers this source revision."
                 )
@@ -360,12 +393,20 @@ class Coordinator:
             "uncertainties": plan.get("uncertainties", []),
             "external_sources": plan.get("external_sources", []),
         }
+        if replaces:
+            body["replaces"] = replaces
         folder = self.config.state / "proposals"
         folder.mkdir(exist_ok=True)
         review = (
             f"# Processing proposal {batch_id}\n\nNo vault changes until explicit approval.\n\n"
         )
         review += f"Purpose: {purpose}\n\n"
+        if replaces:
+            review += (
+                "Replaces these unapproved proposals (fresh approval required):\n"
+                + "\n".join(f"- `{ident}`" for ident in replaces)
+                + "\n\n"
+            )
         if authorization:
             review += (
                 "## Scoped authorization\n\n```json\n" + canonical(authorization) + "\n```\n\n"
@@ -399,6 +440,17 @@ class Coordinator:
         (folder / (batch_id + ".md")).write_text(review)
         (folder / (batch_id + ".json")).write_text(canonical(body))
         with self.db:
+            for ident in replaces:
+                changed = self.db.execute(
+                    "UPDATE proposals SET state='superseded' WHERE id=? AND state='pending'",
+                    (ident,),
+                ).rowcount
+                if changed != 1:
+                    raise VaultError("invalid_replacement", "Replacement precondition changed.")
+                self.db.execute(
+                    "UPDATE work SET state='pending',proposal_id=NULL WHERE proposal_id=? AND state<>'completed'",
+                    (ident,),
+                )
             self.db.execute(
                 "INSERT INTO proposals(id,body,state,created) VALUES (?,?,'pending',?)",
                 (batch_id, canonical(body), now()),

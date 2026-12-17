@@ -147,3 +147,17 @@ Add these fields to the existing draft, then register it again with `propose`:
 
 Recheck source revisions and target hashes before registering. Do not include linked
 PDFs as proposal sources unless they have their own appropriate authorization.
+
+## Explicit replacement of pending proposals
+
+When the owner requests consolidation or revision of still-current, unapproved
+proposals, include `"replaces": ["FULL_OLD_PROPOSAL_ID", ...]` in the new plan.
+All named proposals must be pending, have the same purpose/authorization, and
+have every source ID/revision included in the replacement. Normal validation,
+source/target hashes, eligibility, grounding and batch limits still apply.
+Registration atomically retires the old proposals and reserves their sources
+for the new one. Original artifacts and approval history remain intact.
+Invalid replacements leave reservations unchanged. Approved/completed batches
+cannot be replaced this way. Deliver and acknowledge the new full artifact;
+only a fresh approval of its new ID can authorize application. Never edit
+source files or the processing log merely to force old proposals stale.
